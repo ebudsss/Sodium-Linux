@@ -30,10 +30,14 @@ jobs:
             patchelf \
             xdg-utils
       - run: npm install
-      - name: Generate app icon (512x512 "Na" tile)
+      # src-tauri/icons is tracked in the repo (generated once with
+      # scripts/gen-icon.py + `tauri icon`), so CI only verifies it
+      # rather than regenerating it — regeneration needs Pillow, which
+      # the runner image does not ship.
+      - name: Verify app icons are present
         run: |
-          python3 scripts/gen-icon.py
-          npx tauri icon app-icon.png
+          test -f src-tauri/icons/icon.png || { echo "src-tauri/icons/icon.png missing"; exit 1; }
+          test -f src-tauri/icons/32x32.png || { echo "src-tauri/icons/32x32.png missing"; exit 1; }
       - name: Build bundles
         run: npm run build -- --bundles deb,appimage
       - uses: actions/upload-artifact@v4
