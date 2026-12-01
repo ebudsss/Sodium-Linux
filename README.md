@@ -81,13 +81,20 @@ Semua data dan sesi login tersimpan **lokal di PC kamu** (folder profil per laya
 
 ## Pengembangan
 
-Persyaratan: [Rust](https://www.rust-lang.org/tools/install), Node 20+, dan runtime WebView2 (sudah terpasang di Windows 11).
+Persyaratan: [Rust](https://www.rust-lang.org/tools/install), Node 20+, dan runtime webview bawaan OS (WebView2 di Windows, WebKitGTK 4.1 di Linux).
 
 ```bash
 npm install
 npm run dev     # mode pengembangan
 npm run build   # hasil installer di src-tauri/target/release/bundle
 ```
+
+### Linux
+
+Versi Linux dibangun dari sumber yang sama: `.deb` dan AppImage di
+`src-tauri/target/release/bundle/`. Prasyarat paket sistem, perintah
+build, dan tabel lengkap fitur yang berbeda dari versi Windows ada di
+[docs/BUILD-LINUX.md](docs/BUILD-LINUX.md).
 
 Rancangan lengkap dan alasan di balik keputusan desainnya ada di [docs/BLUEPRINT.md](docs/BLUEPRINT.md).
 

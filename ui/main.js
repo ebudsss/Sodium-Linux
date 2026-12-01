@@ -71,7 +71,7 @@ const store = {
 // side: localStorage is the working copy, but it dies with the
 // webview profile data; config.json survives that. Saves are
 // debounced and revisioned; at startup a newer config.json wins.
-const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto"];
+const CFG_KEYS = ["sodium.services", "sodium.pinned", "sodium.disabled", "sodium.groups", "sodium.showNames", "sodium.lastActive", "sodium.onboarded", "sodium.zoom", "sodium.zoomByService", "sodium.maxAlive", "sodium.downloads", "sodium.dlSeenAt", "sodium.lastUpdateCheck", "sodium.iconSize", "sodium.ytAdblock", "sodium.ytAdblockInfo", "sodium.ytAdblockScript", "sodium.splitRatio", "sodium.splitCompanion", "sodium.splitOn", "sodium.notifSeenAt", "sodium.mute", "sodium.lockAuto" ];
 let cfgRev = parseInt(localStorage.getItem("sodium.cfgRev") || "0", 10) || 0;
 let cfgTimer = null;
 let applyingConfig = false;
@@ -112,6 +112,12 @@ applyIconSize();
 const nav = document.getElementById("services");
 const { invoke } = window.__TAURI__.core;
 const el = (id) => document.getElementById(id);
+
+// Sodium ships installers for Windows (.exe) and Linux (.deb /
+// AppImage); a few UI decisions differ per platform. Declared here,
+// before any use, because a `const` read from its temporal dead zone
+// throws and would take the whole UI down.
+const PLATFORM = /Linux/i.test(navigator.userAgent) ? "linux" : "windows";
 
 function hostOf(u) {
   try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; }
@@ -2860,11 +2866,11 @@ function renderDownloads() {
       bar.appendChild(fill);
       const acts = document.createElement("div");
       acts.className = "dlActs";
-      if (r.status === "downloading") {
+      if (r.status === "downloading" && PLATFORM !== "linux") {
         acts.appendChild(dlActBtn("Jeda", () => invoke("download_pause", { id: r.id })
           .catch(() => showToast("Jeda gagal — unduhan sudah tidak berjalan."))));
       }
-      if ((r.status === "paused" || r.status === "interrupted") && r.canResume) {
+      if ((r.status === "paused" || r.status === "interrupted") && r.canResume && PLATFORM !== "linux") {
         acts.appendChild(dlActBtn("Lanjut", () => invoke("download_resume", { id: r.id })
           .catch(() => showToast("Lanjut gagal — unduhan sudah tidak bisa dilanjutkan."))));
       }
@@ -3809,10 +3815,99 @@ el("permSave").addEventListener("click", async () => {
 // is compared with the running version. The installer downloads
 // inside Sodium (the UI webview has the same download handler as
 // the service webviews); once it lands, the panel offers to run it.
+// Top bar fitting.
+//
+// The bar is a fixed-height flex row: name area on the left, tools on
+// the right. With a long active-service name, or with the wider font
+// metrics some systems provide, the two sides can need more room than
+// the window has — and because #topbar is position:fixed, whatever
+// does not fit is simply clipped by the window edge (that is how the
+// Cek update button used to disappear on the right).
+//
+// A width media query cannot express this: the amount of room the
+// tools need depends on the text in them, not on the viewport. So
+// measure instead. Secondary items are dropped in order of how little
+// they cost the user — the version label first, then the "Cek update"
+// text becomes icon-sized — until the row fits. Everything restored at
+// the front of the list is put back as soon as room returns.
+//
+// The update button itself is never hidden: it is the item that was
+// being clipped, and a control the user cannot see is a control that
+// does not exist. Its label may shorten, its hit target may not.
+let topbarPacking = false;
+function fitTopbar() {
+  // Guard against re-entry from our own mutations: this function
+  // changes #appVersion.hidden and #updateBtn's class, and the
+  // observer below watches exactly those nodes. Without the flag the
+  // observer would re-fire on every change we make and spin forever,
+  // freezing the UI (nothing clickable).
+  if (topbarPacking) return;
+  topbarPacking = true;
+  try {
+    const bar = el("topbar");
+    const tools = document.querySelector(".topTools");
+    const ver = el("appVersion");
+    const upd = el("updateBtn");
+    if (!bar || !tools || !ver || !upd) return;
+    const hadVer = !ver.hidden;
+    // Measure with the label shown, so scrollWidth reflects the
+    // unconstrained need rather than the current squeezed state.
+    if (bar.scrollWidth <= bar.clientWidth) {
+      if (!hadVer) ver.hidden = false;
+      upd.classList.remove("compact");
+      return;
+    }
+    if (hadVer) {
+      ver.hidden = true;
+      if (bar.scrollWidth <= bar.clientWidth) return;
+    }
+    upd.classList.add("compact");
+  } finally {
+    topbarPacking = false;
+  }
+}
+
+window.addEventListener("resize", fitTopbar);
+// Watch only what legitimately changes the row's contents: the active
+// service name's text, and tools being shown/hidden — NOT attributes
+// on #updateBtn, since fitTopbar itself toggles that class (watching
+// it would feed the observer its own output).
+if (typeof MutationObserver !== "undefined") {
+  const nameEl = el("activeName");
+  if (nameEl) {
+    new MutationObserver(fitTopbar).observe(nameEl, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  }
+  const toolsEl = document.querySelector(".topTools");
+  if (toolsEl) {
+    new MutationObserver(fitTopbar).observe(toolsEl, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ["hidden"],
+    });
+  }
+}
+
 let appVer = "";
+// Sodium ships installers for Windows (NSIS .exe) and Linux (.deb /
+// AppImage). The updater panel's download+run flow only exists for
+// the Windows installer: on Linux the release page is the honest
+// route (the .deb must go through the package manager), so the
+// panel offers "Buka di browser" instead of a download button.
 let updateAssetUrl = "";
 let pendingLatest = "";
 function refreshUpdateButtons() {
+  // Linux has no in-app installer: a .deb belongs to the package
+  // manager, and the release also ships an AppImage. The panel
+  // therefore only ever offers "Buka di browser" there.
+  if (PLATFORM === "linux") {
+    el("updateInstall").hidden = true;
+    el("updateDownload").hidden = true;
+    return;
+  }
   const ready = !!installerPath;
   el("updateInstall").hidden = !ready;
   el("updateDownload").hidden = ready;
@@ -3851,7 +3946,9 @@ async function checkUpdate(manual) {
       if (manual) showToast("Sodium sudah versi terbaru (v" + appVer + ").");
       return;
     }
-    const asset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name)) || (rel.assets || [])[0];
+    const linuxAsset = (rel.assets || []).find(a => /\.(deb|AppImage)$/i.test(a.name));
+    const winAsset = (rel.assets || []).find(a => /setup\.exe$/i.test(a.name));
+    const asset = (PLATFORM === "linux" ? linuxAsset : winAsset) || (rel.assets || [])[0];
     updateAssetUrl = asset ? asset.browser_download_url : rel.html_url;
     pendingLatest = latest;
     // An installer for this exact version may already sit in the

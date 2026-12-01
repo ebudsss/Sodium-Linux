@@ -3,3 +3,7 @@ src-tauri/target/
 dist/
 .DS_Store
 *.log
+# Tauri regenerates these on build (schema + platform icon sets).
+src-tauri/gen/
+src-tauri/icons/android/
+src-tauri/icons/ios/

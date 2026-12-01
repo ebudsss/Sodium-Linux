@@ -15,7 +15,11 @@
 body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
 #sidebar{position:fixed;left:0;top:0;bottom:0;width:76px;background:var(--chrome);display:flex;flex-direction:column;align-items:center;padding:10px 0;gap:8px;z-index:10}
 #activePill{position:absolute;left:3px;top:0;width:4px;height:24px;border-radius:2px;background:var(--accent);transition:transform .18s var(--ease-in-out),opacity .15s ease;z-index:11;pointer-events:none}
-#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1}
+#services{display:flex;flex-direction:column;gap:8px;overflow-y:auto;overscroll-behavior:contain;flex:1 1 auto;min-height:0}
+/* The two controls under the service list must never be squeezed out.
+   #services is the only flexible child; these keep their box and the
+   list above them scrolls instead. */
+#addBtn,#settingsBtn{flex:0 0 auto}
 .svc{width:var(--svc);height:var(--svc);border-radius:14px;border:2px solid transparent;background:var(--raised);color:var(--text);font-size:calc(var(--svc)*.375);font-weight:700;cursor:pointer;position:relative;overflow:hidden;padding:0}
 .svc:hover{background:var(--hover)}
 .svc.active{background:var(--hover)}
@@ -71,15 +75,15 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .mgFormBtns{display:flex;justify-content:space-between;gap:8px;margin-top:12px;flex-wrap:wrap}
 .mgFormBtnsSide{display:flex;gap:8px;flex-wrap:wrap}
 .mgFormBtns button{padding:7px 12px;border-radius:8px;border:0;font-weight:600;cursor:pointer;font-size:12px}
-#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9}
-.topLeft{display:flex;align-items:center;gap:8px;min-width:0}
+#topbar{position:fixed;left:76px;top:0;right:0;height:44px;background:var(--chrome);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:flex-start;gap:12px;padding:0 14px;z-index:9;overflow:hidden}
+.topLeft{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto;overflow:hidden}
 .topLeft #reloadBtn{flex:none}
-#activeName{font-weight:600;font-size:14px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#activeName{font-weight:600;font-size:14px;min-width:0;flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .naTile{width:56px;height:56px;border-radius:14px;background:var(--accent);color:var(--on-accent);font-size:26px;font-weight:800;display:flex;align-items:center;justify-content:center;margin:0 0 16px}
 ::-webkit-scrollbar{width:10px;height:10px}
 ::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:5px;border:2px solid var(--bg)}
 ::-webkit-scrollbar-track{background:transparent}
-.topTools{display:flex;align-items:center;gap:16px;margin-left:auto}
+.topTools{display:flex;align-items:center;gap:16px;margin-left:auto;flex:0 0 auto}
 .zoomCtl{display:flex;align-items:center;gap:4px}
 .zoomCtl button{background:var(--raised);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;min-width:30px;height:28px;font-weight:600;cursor:pointer}
 .zoomCtl button:hover{background:var(--hover)}
@@ -98,6 +102,21 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 .toolBtn:hover{background:var(--raised);color:var(--text)}
 .toolBtn.wide{font-size:12px;padding:0 10px}
 .topLeft #notifBtn{flex:none}
+.topTools>*{flex:0 0 auto}
+/* Narrow windows (and Linux font metrics, which are wider than
+   Segoe UI for the same text) cannot fit every tool at the default
+   spacing. Tighten the row instead of letting its right end — the
+   Cek update button — slide under the window edge. */
+@media (max-width:1180px){
+  #topbar{gap:8px;padding:0 10px}
+  .topTools{gap:8px}
+  .topLeft{gap:6px}
+  .appVersion{display:none}
+}
+@media (max-width:980px){
+  .topTools{gap:4px}
+  #updateBtn.wide{padding:0 6px}
+}
 #notifBtn[hidden]{display:none}
 #notifBtn.notifDim{opacity:.55}
 #dlPill{background:var(--raised);border:1px solid var(--accent);border-radius:99px;padding:3px 12px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--accent);white-space:nowrap}
@@ -230,7 +249,7 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 #scrim[hidden]{display:none}
 #scrim:not([hidden]){animation:fadeIn .14s var(--ease-out)}
 @keyframes fadeIn{from{opacity:0}}
-.appVersion{font-size:12px;color:var(--muted);white-space:nowrap}
+.appVersion{font-size:12px;color:var(--muted);white-space:nowrap;flex:0 0 auto}
 .picker[hidden]{display:none}
 .popMenu{position:fixed;width:208px;background:var(--panel);color:var(--text);border:1px solid var(--border-strong);border-radius:12px;padding:6px;z-index:30;display:flex;flex-direction:column;box-shadow:var(--shadow)}
 .popMenu:not([hidden]){animation:popIn .16s var(--ease-out)}
@@ -351,6 +370,10 @@ body.showNames .svcImg{width:var(--svc-sm);height:var(--svc-sm);border-radius:8p
 #editAdblockBtn{margin-top:14px;padding:8px 14px;border-radius:8px;border:0;font-weight:600;cursor:pointer}
 .pickerFoot .footLeft{margin-right:auto}
 #updateBtn{position:relative}
+/* Packed state, chosen by fitTopbar in main.js when the row would
+   otherwise overflow: the label gives way, the button does not. */
+#updateBtn.compact{min-width:30px;padding:0 6px;font-size:0;gap:0}
+#updateBtn.compact::before{content:"↻";font-size:15px;line-height:1}
 .updateDot{position:absolute;top:4px;right:4px;width:8px;height:8px;border-radius:50%;background:var(--badge);pointer-events:none}
 .updateDot[hidden]{display:none}
 .confirmBody{font-size:13px;color:var(--text-2);line-height:1.55;margin:12px 0 4px}

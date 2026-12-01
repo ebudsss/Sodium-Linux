@@ -324,11 +324,17 @@ struct DlOperation(webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2D
 unsafe impl Send for DlOperation {}
 #[cfg(target_os = "windows")]
 unsafe impl Sync for DlOperation {}
-#[cfg(not(target_os = "windows"))]
-struct DlOperation;
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+struct DlOperation(webkit2gtk::Download);
+#[cfg(target_os = "linux")]
 unsafe impl Send for DlOperation {}
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+unsafe impl Sync for DlOperation {}
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+struct DlOperation;
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+unsafe impl Send for DlOperation {}
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 unsafe impl Sync for DlOperation {}
 
 /// One download the v0.14.0 observer is tracking: the live
@@ -424,10 +430,106 @@ fn logical_inner_size(window: &tauri::Window) -> LogicalSize<f64> {
     LogicalSize::new(size.width as f64 / scale, size.height as f64 / scale)
 }
 
-/// Bounds for Sodium's own UI webview: the full window.
-fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
-    (LogicalPosition::new(0.0, 0.0), logical_inner_size(window))
+/// The window's logical client size, used for every child webview.
+///
+/// `inner_size()` on Linux can disagree with the GTK toplevel: measured
+/// on this machine it reported 1460x1046 for a window the compositor
+/// had actually allocated as 1370x923. Sizing the child from the larger
+/// number makes the page lay itself out past the area the webview
+/// covers, which cut off the sidebar's bottom controls (+, settings).
+/// `sync_webviews_to_gtk` below is what keeps the children on the real
+/// GTK size; this is the fallback used before that has run.
+fn window_logical_size(window: &tauri::Window) -> LogicalSize<f64> {
+    logical_inner_size(window)
 }
+
+fn full_bounds(window: &tauri::Window) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    (LogicalPosition::new(0.0, 0.0), window_logical_size(window))
+}
+
+/// Size every child webview to the GTK toplevel's real client area.
+///
+/// The GTK size can only be read from inside `with_webview`'s callback,
+/// and that callback is asynchronous. Earlier attempts either cached a
+/// value the signal had not yet produced (connect_size_allocate only
+/// fires on *change*, and the window is already allocated by the time
+/// the hook is attached) or read it synchronously through a value the
+/// closure had not yet written. This does the work inside the callback
+/// itself, so the number is always the live one, and applies the resize
+/// from an idle tick so GTK's allocation cycle is never re-entered.
+#[cfg(target_os = "linux")]
+fn sync_webviews_to_gtk(window: &tauri::Window) {
+    use gtk::prelude::*;
+    let Some(wv) = window.app_handle().get_webview(UI_LABEL) else {
+        return;
+    };
+    let win = window.clone();
+    let _ = wv.with_webview(move |platform| {
+        let wk = platform.inner();
+        let Some(toplevel) = wk.toplevel() else {
+            return;
+        };
+        let Ok(gtk_win) = toplevel.downcast::<gtk::Window>() else {
+            return;
+        };
+        let (w, h) = gtk_win.size();
+        if w <= 1 || h <= 1 {
+            return;
+        }
+        // Apply from idle: calling set_size inside this callback would
+        // re-enter GTK's layout and starve the main loop.
+        let win2 = win.clone();
+        gtk::glib::idle_add_local_once(move || {
+            apply_gtk_size(&win2, w, h);
+        });
+    });
+}
+
+/// Apply a known GTK client size to every child webview of `window`.
+///
+/// Split out so the size can come from the asynchronous GTK read in
+/// `sync_webviews_to_gtk` without any cache or ordering assumptions.
+fn apply_gtk_size(window: &tauri::Window, w: i32, h: i32) {
+    // Never size a child larger than the window: anything past the
+    // window's edge is invisible, and CSS `bottom:0` / `right:0`
+    // elements anchored there end up outside the visible area. When GTK
+    // and tao disagree (they do on Wayland), the smaller number is the
+    // safe one — a child smaller than the window leaves a gap the page
+    // simply reflows into, while a child larger than the window
+    // silently swallows whatever is anchored to its far edge.
+    let (mut w, mut h) = (w, h);
+    if let Ok(t) = window.inner_size() {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let tw = (t.width as f64 / scale).round() as i32;
+        let th = (t.height as f64 / scale).round() as i32;
+        if tw > 1 && tw < w {
+            w = tw;
+        }
+        if th > 1 && th < h {
+            h = th;
+        }
+    }
+    if w <= 1 || h <= 1 {
+        return;
+    }
+    let app = window.app_handle();
+    let pos = LogicalPosition::new(0.0, 0.0);
+    let size = LogicalSize::new(w as f64, h as f64);
+    if let Some(ui) = app.get_webview(UI_LABEL) {
+        let _ = ui.set_position(pos);
+        let _ = ui.set_size(size);
+    }
+    let (ppos, psize) = popup_bounds(window);
+    if let Some(pop) = app.get_webview(POPUP_LABEL) {
+        let _ = pop.set_position(ppos);
+        let _ = pop.set_size(psize);
+    }
+    let state = app.state::<AppState>();
+    layout_services(&app, &state, window);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_webviews_to_gtk(_window: &tauri::Window) {}
 
 /// Bounds for a service webview: right of the sidebar, below the top
 /// bar.
@@ -1114,8 +1216,57 @@ fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
 
 /// Sodium ships for Windows only; anywhere else the bridge is
 /// simply absent and pages cannot report notifications.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn attach_bridge(_app: &tauri::AppHandle, _wv: &tauri::Webview, _id: &str) {}
+
+/// Linux bridge: the page side posts through
+/// `window.webkit.messageHandlers.sodium`, which bridge.js maps onto
+/// the same shape WebView2 uses. Registering the handler here feeds
+/// every payload into handle_bridge_message — one parser, one
+/// notification model, both platforms.
+#[cfg(target_os = "linux")]
+fn attach_bridge(app: &tauri::AppHandle, wv: &tauri::Webview, id: &str) {
+    use javascriptcore::ValueExt;
+    use webkit2gtk::{UserContentManagerExt, WebViewExt};
+
+    let app = app.clone();
+    let id = id.to_string();
+    let label = label_for(&id);
+    {
+        let state = app.state::<AppState>();
+        if !state.bridge_attached.lock().unwrap().insert(label.clone()) {
+            return;
+        }
+    }
+    let _ = wv.with_webview(move |platform| {
+        let wk = platform.inner();
+        let Ok(manager) = wk.user_content_manager().ok_or(()) else {
+            let state = app.state::<AppState>();
+            state.bridge_attached.lock().unwrap().remove(&label);
+            return;
+        };
+        let handler_app = app.clone();
+        let handler_id = id.clone();
+        manager.connect_script_message_received(Some("sodium"), move |_m, msg| {
+            let text = msg
+                .js_value()
+                .map(|v| v.to_str().to_string())
+                .unwrap_or_default();
+            // bridge.js posts a JSON string; unwrap the string literal
+            // so the Rust parser sees the WebView2 shape.
+            let text = match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(serde_json::Value::String(s)) => s,
+                Ok(_) => text,
+                Err(_) => return,
+            };
+            handle_bridge_message(&handler_app, &handler_id, &text);
+        });
+        if !manager.register_script_message_handler("sodium") {
+            let state = app.state::<AppState>();
+            state.bridge_attached.lock().unwrap().remove(&label);
+        }
+    });
+}
 
 /// Re-attach insurance (v0.10.1): paths that SHOW a service
 /// call this so a live webview whose handler registration
@@ -1250,8 +1401,169 @@ fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source:
 /// Sodium ships for Windows only; anywhere else there is
 /// simply no download observer and the drawer keeps the
 /// start/finish behaviour it had before v0.14.0.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn attach_download_observer(_app: &tauri::AppHandle, _wv: &tauri::Webview, _source: &str) {}
+
+/// Content-Length of a WebKitGTK download, or -1 when absent (the
+/// drawer draws an indeterminate bar then).
+#[cfg(target_os = "linux")]
+fn dl_total(d: &webkit2gtk::Download) -> i64 {
+    use webkit2gtk::{DownloadExt, URIResponseExt};
+    d.response()
+        .and_then(|r| {
+            r.http_headers()
+                .and_then(|h| h.one("Content-Length").map(|v| v.to_string()))
+        })
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(-1)
+}
+
+/// Emit one "download-progress" for a WebKitGTK download.
+#[cfg(target_os = "linux")]
+fn dl_emit(
+    app: &tauri::AppHandle,
+    id: &str,
+    source: &str,
+    d: &webkit2gtk::Download,
+    total: i64,
+    status: &str,
+    reason: String,
+) {
+    use webkit2gtk::DownloadExt;
+    let dest = d.destination().map(|p| p.to_string());
+    let name = dest
+        .as_deref()
+        .map(|p| {
+            std::path::Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string())
+        })
+        .unwrap_or_else(|| "unduhan".to_string());
+    let _ = app.emit_to(
+        UI_LABEL,
+        "download-progress",
+        DownloadProgress {
+            id: id.to_string(),
+            source: source.to_string(),
+            name,
+            path: dest.unwrap_or_default(),
+            received: d.received_data_length() as i64,
+            total,
+            status: status.to_string(),
+            can_resume: false,
+            reason,
+        },
+    );
+}
+
+/// Linux download tracker: WebKitGTK reports downloads on the
+/// WebContext (one per service, since each service has its own
+/// data_directory), before wry hands the decision to Tauri. Follow
+/// the Download's own signals for live progress; pause and resume are
+/// not part of WebKitGTK's API, so the UI only offers Batal there.
+#[cfg(target_os = "linux")]
+fn attach_download_observer(app: &tauri::AppHandle, wv: &tauri::Webview, source: &str) {
+    use webkit2gtk::glib::object::ObjectExt;
+    use webkit2gtk::{DownloadExt, WebContextExt, WebViewExt};
+
+    let app = app.clone();
+    let source = source.to_string();
+    let _ = wv.with_webview(move |platform| {
+        let wk = platform.inner();
+        let Ok(context) = wk.context().ok_or(()) else {
+            return;
+        };
+        if unsafe { context.data::<std::sync::atomic::AtomicBool>("sodium-dl-observed") }.is_some() {
+            return;
+        }
+        unsafe {
+            context.set_data(
+                "sodium-dl-observed",
+                std::sync::atomic::AtomicBool::new(true),
+            );
+        }
+        let handler_app = app.clone();
+        let handler_source = source.clone();
+        context.connect_download_started(move |_ctx, download| {
+            if download.destination().is_none() {
+                return;
+            }
+            let state = handler_app.state::<AppState>();
+            let id = {
+                let seq = state
+                    .dl_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                format!("dl-{seq}")
+            };
+            state.dl_ops.lock().unwrap().insert(
+                id.clone(),
+                DlOp {
+                    op: DlOperation(download.clone()),
+                    source: handler_source.clone(),
+                    last_emit_ms: 0,
+                    last_received: 0,
+                },
+            );
+            dl_emit(
+                &handler_app,
+                &id,
+                &handler_source,
+                download,
+                dl_total(download),
+                "downloading",
+                String::new(),
+            );
+            let progress_app = handler_app.clone();
+            let progress_source = handler_source.clone();
+            let progress_id = id.clone();
+            download.connect_received_data(move |d, _len| {
+                let received = d.received_data_length() as i64;
+                {
+                    let state = progress_app.state::<AppState>();
+                    let mut ops = state.dl_ops.lock().unwrap();
+                    let Some(op) = ops.get_mut(&progress_id) else {
+                        return;
+                    };
+                    let now = unix_ms();
+                    if now.saturating_sub(op.last_emit_ms) < 250 {
+                        return;
+                    }
+                    op.last_emit_ms = now;
+                    op.last_received = received;
+                }
+                dl_emit(
+                    &progress_app,
+                    &progress_id,
+                    &progress_source,
+                    d,
+                    dl_total(d),
+                    "downloading",
+                    String::new(),
+                );
+            });
+            let finish_app = handler_app.clone();
+            let finish_source = handler_source.clone();
+            let finish_id = id;
+            download.connect_finished(move |d| {
+                let state = finish_app.state::<AppState>();
+                if state.dl_ops.lock().unwrap().remove(&finish_id).is_none() {
+                    return; // cancelled: download_cancel already reported it
+                }
+                dl_emit(
+                    &finish_app,
+                    &finish_id,
+                    &finish_source,
+                    d,
+                    dl_total(d),
+                    "completed",
+                    String::new(),
+                );
+            });
+        });
+    });
+}
 
 /// Register one freshly started download with the observer
 /// (v0.14.0): mint its id, store the live operation for the
@@ -1592,7 +1904,38 @@ fn download_cancel(
         }
         return r;
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        // WebKitGTK owns the download; the tracker kept the live
+        // Download so Batal can cancel it. A cancelled download fires
+        // the same "finished" signal as a successful one, so the entry
+        // is removed FIRST — the finished handler uses its absence to
+        // tell the two apart.
+        use webkit2gtk::DownloadExt;
+        let op = state.dl_ops.lock().unwrap().remove(&id).map(|e| e.op);
+        let Some(op) = op else {
+            return Err("Unduhan sudah tidak berjalan.".to_string());
+        };
+        op.0.cancel();
+        let _ = app.emit_to(
+            UI_LABEL,
+            "download-progress",
+            DownloadProgress {
+                id: id.clone(),
+                source: String::new(),
+                name: String::new(),
+                path: String::new(),
+                received: op.0.received_data_length() as i64,
+                total: -1,
+                status: "cancelled".to_string(),
+                can_resume: false,
+                reason: "Dibatalkan".to_string(),
+            },
+        );
+        settle_popup_close(&app);
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     return Err("Unduhan tidak didukung di platform ini.".to_string());
 }
 
@@ -1605,7 +1948,12 @@ fn download_pause(state: State<'_, AppState>, id: String) -> Result<(), String> 
     return with_dl_op(&state, &id, |op| {
         unsafe { op.Pause() }.map_err(|e| e.to_string())
     });
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (&state, &id);
+        return Err("Jeda unduhan belum tersedia di Linux.".to_string());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     return Err("Unduhan tidak didukung di platform ini.".to_string());
 }
 
@@ -1618,7 +1966,12 @@ fn download_resume(state: State<'_, AppState>, id: String) -> Result<(), String>
     return with_dl_op(&state, &id, |op| {
         unsafe { op.Resume() }.map_err(|e| e.to_string())
     });
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (&state, &id);
+        return Err("Lanjut unduhan belum tersedia di Linux.".to_string());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     return Err("Unduhan tidak didukung di platform ini.".to_string());
 }
 
@@ -1715,6 +2068,28 @@ fn record_notification(list: &mut Vec<PageNotification>, note: PageNotification)
     NotifRecord::Added
 }
 
+/// Raise a desktop notification for a page notification on Linux.
+/// WebKitGTK has no WebView2-style notification host: a page's
+/// `new Notification()` is accepted by the permission handler and
+/// then never shown. notify-send is the freedesktop door every
+/// desktop's daemon implements; the body goes in as one argument, so
+/// page text can never become a command.
+#[cfg(target_os = "linux")]
+fn notify_linux(note: &PageNotification) {
+    let body = note.body.replace('\n', " ");
+    let summary = if note.title.is_empty() {
+        "Sodium"
+    } else {
+        note.title.as_str()
+    };
+    let _ = std::process::Command::new("notify-send")
+        .arg("--app-name=Sodium")
+        .arg("--icon=sodium")
+        .arg(summary)
+        .arg(body)
+        .spawn();
+}
+
 /// Handle one raw bridge message from one service's page. The
 /// page is untrusted: the payload is size-capped before
 /// parsing, the version and type must match the known
@@ -1764,6 +2139,8 @@ fn handle_bridge_message(app: &tauri::AppHandle, id: &str, text: &str) {
             };
             match outcome {
                 NotifRecord::Added => {
+                    #[cfg(target_os = "linux")]
+                    notify_linux(&note);
                     let _ = app.emit_to(UI_LABEL, "notif-added", note);
                     schedule_persist_notifications(app);
                 }
@@ -2439,7 +2816,13 @@ fn open_external(url: String) -> Result<(), String> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err("only http/https links can be opened externally".into());
     }
-    std::process::Command::new("explorer")
+    // Windows opens through explorer; Linux through xdg-open (part of
+    // xdg-utils, present on every desktop).
+    #[cfg(target_os = "windows")]
+    let opener = "explorer";
+    #[cfg(not(target_os = "windows"))]
+    let opener = "xdg-open";
+    std::process::Command::new(opener)
         .arg(parsed.as_str())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -2854,7 +3237,26 @@ fn left_button_down() -> bool {
     (unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000) != 0
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: XQueryPointer's button mask is the only portable way to
+/// ask X11 for the global button state. Wayland exposes no such
+/// query, so there the function reports "still down" and the drag
+/// session ends on its own deadline instead.
+#[cfg(target_os = "linux")]
+fn left_button_down() -> bool {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, KeyButMask};
+    let (conn, screen_num) = match x11rb::connect(None) {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    let root = conn.setup().roots[screen_num].root;
+    match conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
+        Some(reply) => reply.mask.contains(KeyButMask::BUTTON1),
+        None => true,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn left_button_down() -> bool {
     true
 }
@@ -2950,14 +3352,34 @@ fn reload_service(app: tauri::AppHandle, state: State<'_, AppState>) {
     }
 }
 
-/// Show a downloaded file selected in Explorer.
+/// Show a downloaded file in the file manager. Windows selects the
+/// file in Explorer; Linux opens its containing folder (xdg-open has
+/// no "select" verb, and guessing the desktop's file manager would
+/// be worse than opening the folder itself).
 #[tauri::command]
 fn reveal_file(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg(format!("/select,\"{path}\""))
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,\"{path}\""))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let p = std::path::PathBuf::from(&path);
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().map(|d| d.to_path_buf()).unwrap_or(p)
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 /// Open a downloaded file with its default application
@@ -2998,7 +3420,13 @@ fn open_file(path: String) -> Result<(), String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("windows only".into())
+        // xdg-open dispatches to the mime handler, which is exactly
+        // what ShellExecuteW's "open" verb does on Windows.
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -3263,9 +3691,39 @@ fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String>
     }
 }
 
+/// Linux has no DPAPI. The app-lock token is sealed with
+/// AES-256-GCM under a scrypt-derived key, layout:
+///   b"SOD1" | salt(16) | nonce(12) | ciphertext+tag
+/// Windows keeps its native CryptProtectData path untouched.
 #[cfg(not(windows))]
-fn dpapi_protect(_data: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    Err("DPAPI hanya tersedia di Windows.".to_string())
+fn dpapi_protect(data: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    let Some(pin) = entropy else {
+        return Err("Entropi kunci tidak diberikan.".to_string());
+    };
+    let mut salt = [0u8; 16];
+    rand::Rng::fill(&mut rand::rng(), &mut salt[..]);
+    let mut key_bytes = [0u8; 32];
+    scrypt::scrypt(
+        pin,
+        &salt,
+        &scrypt::Params::new(15, 8, 1, 32).map_err(|e| e.to_string())?,
+        &mut key_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut nonce_bytes = [0u8; 12];
+    rand::Rng::fill(&mut rand::rng(), &mut nonce_bytes[..]);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), data)
+        .map_err(|_| "Enkripsi gagal.".to_string())?;
+    let mut out = Vec::with_capacity(32 + ct.len());
+    out.extend_from_slice(b"SOD1");
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
 }
 
 /// Trial decryption is the PIN check: DPAPI integrity makes a
@@ -3306,8 +3764,27 @@ fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, Strin
 }
 
 #[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8], _entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    Err("DPAPI hanya tersedia di Windows.".to_string())
+fn dpapi_unprotect(blob: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Key, Nonce};
+    let Some(pin) = entropy else {
+        return Err("Entropi kunci tidak diberikan.".to_string());
+    };
+    if blob.len() < 32 + 16 || &blob[..4] != b"SOD1" {
+        return Err("Berkas kredensial tidak dikenal.".to_string());
+    }
+    let mut key_bytes = [0u8; 32];
+    scrypt::scrypt(
+        pin,
+        &blob[4..20],
+        &scrypt::Params::new(15, 8, 1, 32).map_err(|e| e.to_string())?,
+        &mut key_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+    cipher
+        .decrypt(Nonce::from_slice(&blob[20..32]), &blob[32..])
+        .map_err(|_| "PIN salah.".to_string())
 }
 
 /// The lock token: 32 bytes from the Windows cryptographic
@@ -3327,7 +3804,11 @@ fn random_token() -> Result<Vec<u8>, String> {
 
 #[cfg(not(windows))]
 fn random_token() -> Result<Vec<u8>, String> {
-    Err("RNG sistem hanya tersedia di Windows.".to_string())
+    // rand draws from the kernel CSPRNG (getrandom), the same source
+    // BCryptGenRandom gives on Windows.
+    let mut buf = vec![0u8; 32];
+    rand::Rng::fill(&mut rand::rng(), &mut buf[..]);
+    Ok(buf)
 }
 
 fn valid_pin(pin: &str) -> bool {
@@ -3776,7 +4257,12 @@ pub fn run() {
                     .global_shortcut()
                     .register_multiple(focus_shortcuts());
             }
-            let size = window.inner_size()?;
+            // inner_size() is PHYSICAL pixels while add_child takes
+            // LOGICAL ones. They coincide at scale 1.0, which is why
+            // this went unnoticed on Windows; on a HiDPI or fractional
+            // scale the UI webview came out wider than the window and
+            // clipped the top bar's right end.
+            let size = logical_inner_size(&window);
             let state = app.state::<AppState>();
             // The split gate's initial value, so the very first
             // layout decisions and the UI's first query agree.
@@ -3804,7 +4290,36 @@ pub fn run() {
             // which keep their separate updater flow: the UI
             // never shows them in the downloads drawer.
             attach_download_observer(app.handle(), &ui_wv, "sodium-update");
-            *state.main_window.lock().unwrap() = Some(window);
+            *state.main_window.lock().unwrap() = Some(window.clone());
+            // First layout, DEFERRED out of the allocation cycle.
+            //
+            // Calling set_size on a child from inside that child's own
+            // sizing notifications re-enters GTK's layout, and the
+            // loop it creates starves the main loop — the window then
+            // stops responding to clicks entirely. Idle callbacks run
+            // after GTK has finished allocating, so the resize is
+            // queued rather than nested.
+            //
+            // Then re-layout a second time on the next idle tick: the
+            // first tick usually runs before GTK has allocated the
+            // toplevel for a window this fresh, and one extra pass is
+            // enough for the size-allocate hook to have recorded the
+            // real numbers.
+            // First layout. `inner_size()` is not trustworthy here, so
+            // ask GTK for the real client area instead; the helper
+            // applies it from an idle tick and repeats once, because
+            // the very first read can precede the toplevel's first
+            // allocation.
+            {
+                let win_a = window.clone();
+                let win_b = window.clone();
+                gtk::glib::idle_add_local_once(move || {
+                    sync_webviews_to_gtk(&win_a);
+                    gtk::glib::idle_add_local_once(move || {
+                        sync_webviews_to_gtk(&win_b);
+                    });
+                });
+            }
             if let Ok(dir) = app.path().download_dir() {
                 *state.download_dir.lock().unwrap() = dir;
             }
@@ -3812,6 +4327,14 @@ pub fn run() {
                 state
                     .tray_ok
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                // No tray host (common on minimal Linux desktops):
+                // tray_ok stays false, so closing the window quits
+                // instead of hiding it into nowhere.
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = app.emit_to(UI_LABEL, "tray-unavailable", ());
+                }
             }
             // App lock (v0.15.0): seed the in-memory configured
             // flag from the credential store (the tray menu's
@@ -3926,25 +4449,14 @@ pub fn run() {
                 }
             }
             if let WindowEvent::Resized(_) = event {
-                let app = window.app_handle();
-                let (ui_pos, ui_size) = full_bounds(window);
-                if let Some(wv) = app.get_webview(UI_LABEL) {
-                    let _ = wv.set_position(ui_pos);
-                    let _ = wv.set_size(ui_size);
-                }
-                if let Some(wv) = app.get_webview(POPUP_LABEL) {
-                    let (ppos, psize) = popup_bounds(window);
-                    let _ = wv.set_position(ppos);
-                    let _ = wv.set_size(psize);
-                }
-                // Service webviews follow the one layout pass:
-                // the active service (and a split companion) get
-                // their new bounds, parked ones just track the
-                // new full size so they are already correct when
-                // activated.
-                let state = app.state::<AppState>();
-                layout_services(&app, &state, window);
-                schedule_gate_check(&app);
+                // Coalesce: a drag-resize fires this continuously, and
+                // re-laying every webview per event would make the
+                // window feel stuck. One idle-time layout is enough.
+                let win_for_resize = window.clone();
+                gtk::glib::idle_add_local_once(move || {
+                    sync_webviews_to_gtk(&win_for_resize);
+                });
+                schedule_gate_check(&window.app_handle());
             }
             // Moving between monitors can flip the split gate
             // either way; recheck it (debounced inside
@@ -3989,5 +4501,22 @@ mod tests {
         assert_eq!(parse_unread("Kotak Masuk (3) - a@b.com"), 3);
         assert_eq!(parse_unread("(2024) Rekap"), 0);
         assert_eq!(parse_unread("WhatsApp"), 0);
+    }
+
+    /// Linux app lock: the token survives a correct PIN, a wrong PIN
+    /// is rejected, and a tampered container fails authentication
+    /// instead of returning garbage.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lock_token_roundtrip() {
+        let token = super::random_token().unwrap();
+        assert_eq!(token.len(), 32);
+        let blob = super::dpapi_protect(&token, Some(b"1234")).unwrap();
+        assert_eq!(super::dpapi_unprotect(&blob, Some(b"1234")).unwrap(), token);
+        assert!(super::dpapi_unprotect(&blob, Some(b"9999")).is_err());
+        let mut tampered = blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(super::dpapi_unprotect(&tampered, Some(b"1234")).is_err());
     }
 }

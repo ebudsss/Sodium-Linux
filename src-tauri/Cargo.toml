@@ -37,3 +37,37 @@ webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Security_Credentials_UI"] }
 windows-future = "0.3"
 
+# Linux port: the notification bridge and the download tracker
+# hang off WebKitGTK's WebView / UserContentManager, the same
+# objects wry drives underneath Tauri. Both crates are already in
+# Cargo.lock as tauri's own Linux dependencies (tauri enables
+# webkit2gtk v2_40, gtk v3_24), so naming them here only makes
+# them direct — no new packages. gdk is used by the split-divider
+# drag to read the global pointer button state.
+#
+# libxdo replaces the Windows GetAsyncKeyState call: the divider
+# drag has to know whether the left mouse button is still down even
+# while the cursor is over a native service webview. X11 only —
+# the Wayland session deliberately has no global pointer query, so
+# the function returns "still down" there and the drag never ends
+# (see left_button_down in src/lib.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_40"] }
+# gtk 0.19 is already webkit2gtk 3's own GTK binding (same version,
+# same gtk-sys in Cargo.lock); naming it makes WidgetExt reachable
+# without duplicating the library.
+gtk = "0.19"
+# Named directly so the bridge (javascriptcore Value -> string) and
+# the download tracker (soup MessageHeaders Content-Length) can
+# reach them. Both are already in Cargo.lock as webkit2gtk's own
+# dependencies at exactly these versions.
+javascriptcore-rs = "2"
+soup3 = "0.9"
+x11rb = "0.13"
+# App lock on Linux replaces DPAPI: the token is sealed with
+# AES-256-GCM under a scrypt-derived key from the PIN. Both crates
+# are small, pure-Rust, and already in Cargo.lock transitively.
+aes-gcm = "0.10"
+scrypt = "0.11"
+rand = "0.9"
+

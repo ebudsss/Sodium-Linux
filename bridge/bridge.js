@@ -60,6 +60,25 @@
       return null;
     }
   }
+  // Linux (WebKitGTK) has no window.chrome.webview: wry exposes the
+  // page->host channel as window.webkit.messageHandlers. The shim
+  // below makes postMessage() here mean the same thing on both
+  // platforms, so the rest of this file (and the notification
+  // hooks it installs) needs no platform branch. Rust registers the
+  // "sodium" handler in attach_bridge (see src/lib.rs).
+  if (!host()) {
+    try {
+      var wk = window.webkit && window.webkit.messageHandlers
+        ? window.webkit.messageHandlers.sodium
+        : null;
+      if (wk) {
+        window.chrome = window.chrome || {};
+        window.chrome.webview = {
+          postMessage: function (s) { wk.postMessage(s); },
+        };
+      }
+    } catch (e) { /* no host channel: reports are dropped */ }
+  }
   function post(obj) {
     var h = host();
     if (!h) return;

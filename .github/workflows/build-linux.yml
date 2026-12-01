@@ -1,0 +1,55 @@
+name: Build Sodium (Linux)
+
+# Linux counterpart of build.yml. Kept as its own workflow so the
+# Windows release job stays byte-for-byte what it was: a Windows
+# push still produces the NSIS/MSI installers exactly as before,
+# and this one adds the .deb and AppImage next to them.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+      - run: npm install
+      - name: Generate app icon (512x512 "Na" tile)
+        run: |
+          python3 scripts/gen-icon.py
+          npx tauri icon app-icon.png
+      - name: Build bundles
+        run: npm run build -- --bundles deb,appimage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sodium-linux
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          body: |
+            Sodium for Linux — install the .deb with your package
+            manager, or make the AppImage executable and run it.
